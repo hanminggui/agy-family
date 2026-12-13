@@ -4,6 +4,11 @@
 // Google Family Group official seat limit: 1 family manager + up to 5 family members = 6 total.
 export const MAX_FAMILY_MEMBERS = 6;
 
+// Bump this whenever SCHEMA_STATEMENTS or the data migrations below change so every
+// cold isolate re-runs ensureSchema() once. Already-migrated databases store it under
+// settings.key = 'schema_version' and cold starts then cost a single D1 round-trip.
+export const SCHEMA_VERSION = '2026-12-13';
+
 export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -263,18 +268,13 @@ export async function ensureSchema(db) {
     if (typeof db.batch === 'function') await db.batch(migrationStmts);
     else for (const s of migrationStmts) await db.run(s.sql, s.params);
   }
-  // Idempotent column migrations for existing SQLite / D1 databases.
-  try {
-    await db.run("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
-  } catch {
-    // Column already exists.
-  }
-  try {
-    await db.run('ALTER TABLE members ADD COLUMN quota_pct REAL');
-  } catch {
-    // Column already exists.
-  }
+  // Legacy column upgrades for old self-hosted SQLite / Docker databases created before
+  // these columns were added to CREATE TABLE above. packages/worker/migrations only runs
+  // during Cloudflare deploys, so the Node/Docker path needs them here. They are part of
+  // the one-time ensureSchema() migration and cost nothing on sentinel-skipped cold starts.
   for (const colSql of [
+    "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
+    'ALTER TABLE members ADD COLUMN quota_pct REAL',
     'ALTER TABLE members ADD COLUMN expected_email_hash TEXT',
     'ALTER TABLE members ADD COLUMN email_hint TEXT',
     'ALTER TABLE members ADD COLUMN email_address TEXT',
@@ -293,4 +293,23 @@ export async function ensureSchema(db) {
       // Column already exists.
     }
   }
+}
+
+// Cheap cold-start sentinel: one settings lookup instead of the full ~45-statement
+// ensureSchema() pass. A missing settings table (brand-new database) or any lookup error
+// falls through to a full migration, then persists the version for later cold starts.
+export async function ensureSchemaVersioned(db) {
+  try {
+    const row = await db.get("SELECT value FROM settings WHERE key = 'schema_version'");
+    if (row && String(row.value) === SCHEMA_VERSION) return false;
+  } catch {
+    // Settings table does not exist yet on a fresh database.
+  }
+  await ensureSchema(db);
+  await db.run(
+    `INSERT INTO settings (key, value, updated_at) VALUES ('schema_version', ?, ?)
+     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [SCHEMA_VERSION, Date.now()],
+  );
+  return true;
 }

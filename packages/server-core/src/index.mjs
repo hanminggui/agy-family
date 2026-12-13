@@ -16,7 +16,7 @@ import { handleAdminRoute } from './routes/admin.mjs';
 import { createAuthHelpers, handleAuthRoute } from './routes/auth.mjs';
 import { handleSyncRoute } from './routes/sync.mjs';
 import { checkLatestRelease } from './release-check.mjs';
-import { ensureSchema } from './schema.mjs';
+import { ensureSchemaVersioned } from './schema.mjs';
 import {
   buildBoardCsv,
   buildBoardPayload,
@@ -50,7 +50,7 @@ export function createApp({
 
   async function initIfNeeded() {
     if (autoMigrate && !migrated) {
-      await ensureSchema(db);
+      await ensureSchemaVersioned(db);
       migrated = true;
     }
   }

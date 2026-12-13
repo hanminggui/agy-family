@@ -168,6 +168,39 @@ test('Worker auth counters survive fresh request handlers and binding wrappers, 
   assert.equal((await d1.prepare('SELECT MAX(failures) AS n FROM auth_failures').first()).n, 1);
 });
 
+test('Worker prologue failures return a retryable 503 JSON response instead of throwing', async (t) => {
+  const originalError = console.error;
+  const logs = [];
+  console.error = (...args) => logs.push(args);
+  t.after(() => {
+    console.error = originalError;
+  });
+
+  const brokenD1 = {
+    prepare() {
+      throw new Error('D1 unavailable');
+    },
+  };
+  const env = { DB: brokenD1, AGY_FAMILY_ADMIN_KEY: 'admin-test' };
+
+  // Preflight never needs D1, so an outage must not break CORS.
+  const preflight = await workerEntry.fetch(new Request('https://board.test/health', { method: 'OPTIONS' }), env);
+  assert.equal(preflight.status, 204);
+  assert.equal(logs.length, 0);
+
+  const res = await workerEntry.fetch(new Request('https://board.test/health'), env);
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get('Retry-After'), '5');
+  assert.deepEqual(await res.json(), { error: '数据库初始化失败，请稍后重试' });
+  assert.equal(logs.length, 1);
+  assert.match(String(logs[0][0]), /\[agy-family\] init failed/);
+
+  // Cron failures are logged and swallowed rather than crashing the scheduled handler.
+  await workerEntry.scheduled({ cron: '0 */6 * * *' }, env, {});
+  assert.equal(logs.length, 2);
+  assert.match(String(logs[1][0]), /\[agy-family\] init failed/);
+});
+
 test('Worker ticket consumption creates exactly one session per valid ticket under concurrent delivery', async (t) => {
   const d1 = createMockD1Binding();
   t.after(() => d1.close());

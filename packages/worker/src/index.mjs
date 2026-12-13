@@ -3,12 +3,16 @@
 // including scheduled() Cron Triggers for proactive offline member alerts.
 
 import { checkOfflineMembersAndAlert, createApp, syncServerPricingCache } from '../../server-core/src/index.mjs';
-import { ensureSchema } from '../../server-core/src/schema.mjs';
+import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
 // burn DDL round-trips against D1 on every single HTTP request.
+// We intentionally do NOT share an in-flight promise between requests: with the
+// handle_cross_request_promise_resolution compatibility flag (on since 2025-05-01) a
+// promise created by one request can never settle in another, which is what turned
+// concurrent cold starts into intermittent 1101s. Concurrent first requests each run the
+// cheap schema_version lookup instead, and the first completed one flips the cache.
 const migratedBindings = new WeakSet();
-const migrationInFlight = new WeakMap();
 
 export function createD1Adapter(d1) {
   if (!d1 || typeof d1.prepare !== 'function') {
@@ -45,18 +49,8 @@ export function createD1Adapter(d1) {
 
 async function ensureMigratedOnce(rawD1, db) {
   if (migratedBindings.has(rawD1)) return;
-  let promise = migrationInFlight.get(rawD1);
-  if (!promise) {
-    promise = ensureSchema(db)
-      .then(() => {
-        migratedBindings.add(rawD1);
-      })
-      .finally(() => {
-        migrationInFlight.delete(rawD1);
-      });
-    migrationInFlight.set(rawD1, promise);
-  }
-  await promise;
+  await ensureSchemaVersioned(db);
+  migratedBindings.add(rawD1);
 }
 
 function extractEnvDefaults(env = {}) {
@@ -76,33 +70,60 @@ function extractEnvDefaults(env = {}) {
   return envDefaults;
 }
 
+// A failed prologue used to surface as an opaque Cloudflare 1101 with no body and no log.
+// Always answer with a retryable 503 and a structured log line instead.
+function dbInitErrorResponse() {
+  return new Response(JSON.stringify({ error: '数据库初始化失败，请稍后重试' }), {
+    status: 503,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Retry-After': '5',
+      'Access-Control-Allow-Origin': '*',
+    },
+  });
+}
+
 export default {
   async fetch(request, env) {
-    const db = createD1Adapter(env.DB);
-    await ensureMigratedOnce(env.DB, db);
+    try {
+      const db = createD1Adapter(env.DB);
+      // Preflight never touches D1, so it must keep answering 204 even while the database
+      // is unavailable or a cold isolate is still migrating.
+      if (request.method !== 'OPTIONS') {
+        await ensureMigratedOnce(env.DB, db);
+      }
 
-    const app = createApp({
-      db,
-      adminKey: String(env.AGY_FAMILY_ADMIN_KEY || '').trim(),
-      publicBaseUrl: String(env.PUBLIC_BASE_URL || '').trim(),
-      envDefaults: extractEnvDefaults(env),
-      runtime: 'cloudflare-workers',
-      autoMigrate: false,
-    });
-    return app(request);
+      const app = createApp({
+        db,
+        adminKey: String(env.AGY_FAMILY_ADMIN_KEY || '').trim(),
+        publicBaseUrl: String(env.PUBLIC_BASE_URL || '').trim(),
+        envDefaults: extractEnvDefaults(env),
+        runtime: 'cloudflare-workers',
+        autoMigrate: false,
+      });
+      return await app(request);
+    } catch (err) {
+      console.error('[agy-family] init failed', err);
+      return dbInitErrorResponse();
+    }
   },
 
   async scheduled(_event, env, ctx) {
-    const db = createD1Adapter(env.DB);
-    await ensureMigratedOnce(env.DB, db);
-    const work = Promise.allSettled([
-      checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
-      syncServerPricingCache(db, { force: false }),
-    ]);
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(work);
-    } else {
-      await work;
+    try {
+      const db = createD1Adapter(env.DB);
+      await ensureMigratedOnce(env.DB, db);
+      const work = Promise.allSettled([
+        checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
+        syncServerPricingCache(db, { force: false }),
+      ]);
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(work);
+      } else {
+        await work;
+      }
+    } catch (err) {
+      console.error('[agy-family] init failed', err);
     }
   },
 };

@@ -210,6 +210,11 @@ export async function parseMemberEmailInput(rawVal) {
   return { action: 'set', hash, email: s, hint: maskEmailHintServer(s) };
 }
 
+// The Fetch spec forbids a body on 101/204/205/304 responses: constructing one throws
+// "Response with null body status ... cannot have a body". Cloudflare turns that throw into
+// a bare 1101, so null-body statuses must never serialize their JSON payload.
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
 export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = true } = {}) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
@@ -222,6 +227,9 @@ export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = tru
     headers['Access-Control-Allow-Origin'] = '*';
     headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+  }
+  if (NULL_BODY_STATUSES.has(status)) {
+    return new Response(null, { status, headers });
   }
   return new Response(JSON.stringify(body), { status, headers });
 }
